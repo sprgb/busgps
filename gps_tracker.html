@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>통학차량 GPS 경로 기록기</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; }
+    body { margin: 0; padding: 16px; background: #111827; color: #f9fafb; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+    .card { background: #1f2937; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; margin: 6px 0; font-size: 15px; }
+    .val { font-weight: 700; color: #38bdf8; }
+    input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #374151; background: #111827; color: #fff; font-size: 16px; margin-bottom: 10px; }
+    button { width: 100%; padding: 16px; border: none; border-radius: 12px; font-size: 18px; font-weight: 700; cursor: pointer; margin-bottom: 10px; }
+    .btn-start { background: #10b981; color: #052e16; }
+    .btn-stop { background: #ef4444; color: #fff; }
+    .btn-mark { background: #f59e0b; color: #1f2937; font-size: 20px; padding: 20px; }
+    .btn-save { background: #3b82f6; color: #fff; }
+    .btn-reset { background: #374151; color: #d1d5db; font-size: 14px; padding: 10px; }
+    .log { font-size: 13px; color: #9ca3af; max-height: 150px; overflow-y: auto; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>🚐 통학차량 경로 실시간 기록</h1>
+
+  <div class="card">
+    <input type="text" id="routeName" value="1회차_등하원" placeholder="코스 이름 입력" />
+    <div class="row"><span>상태</span><span class="val" id="status">대기 중</span></div>
+    <div class="row"><span>기록된 경로 점</span><span class="val" id="ptCount">0개</span></div>
+    <div class="row"><span>정차(승하차) 지점</span><span class="val" id="stopCount">0곳</span></div>
+    <div class="row"><span>현재 좌표 / 정확도</span><span class="val" id="curPos">-</span></div>
+  </div>
+
+  <button class="btn-start" id="toggleBtn" onclick="toggleTracking()">▶ 주행 기록 시작</button>
+  <button class="btn-mark" onclick="markStop()">📍 정차 지점 기록 (승·하차)</button>
+  <button class="btn-save" onclick="downloadJSON()">💾 JSON 파일로 저장</button>
+  <button class="btn-reset" onclick="resetData()">초기화 (다음 회차 준비)</button>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">정차 기록 내역</div>
+    <div class="log" id="stopLog">아직 기록된 정차 지점이 없습니다.</div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "shuttle_gps_record_v1";
+    let watchId = null;
+    let wakeLock = null;
+    let lastPos = null;
+
+    let record = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {
+      routeName: "1회차_등하원",
+      startedAt: null,
+      points: [],
+      stops: []
+    };
+
+    function getDistanceMeters(lat1, lon1, lat2, lon2) {
+      const R = 6371000;
+      const dLat = (lat2 - lat1) * Math.PI / 180;
+      const dLon = (lon2 - lon1) * Math.PI / 180;
+      const a = Math.sin(dLat / 2) ** 2 +
+                Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+                Math.sin(dLon / 2) ** 2;
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function saveLocal() {
+      record.routeName = document.getElementById("routeName").value || "코스";
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(record));
+      renderUI();
+    }
+
+    function renderUI() {
+      document.getElementById("ptCount").textContent = record.points.length + "개";
+      document.getElementById("stopCount").textContent = record.stops.length + "곳";
+      const logEl = document.getElementById("stopLog");
+      if (record.stops.length === 0) {
+        logEl.textContent = "아직 기록된 정차 지점이 없습니다.";
+      } else {
+        logEl.innerHTML = record.stops.map((s, i) =>
+          `#${i + 1} [${s.time.slice(11, 19)}] (${s.lat.toFixed(5)}, ${s.lng.toFixed(5)})`
+        ).join("<br>");
+      }
+    }
+
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) {
+          wakeLock = await navigator.wakeLock.request("screen");
+        }
+      } catch (e) {}
+    }
+
+    function toggleTracking() {
+      const btn = document.getElementById("toggleBtn");
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        if (wakeLock) { wakeLock.release(); wakeLock = null; }
+        document.getElementById("status").textContent = "일시정지됨";
+        btn.textContent = "▶ 주행 기록 재개";
+        btn.className = "btn-start";
+        return;
+      }
+
+      if (!navigator.geolocation) {
+        alert("이 브라우저는 GPS 위치 추적을 지원하지 않습니다.");
+        return;
+      }
+
+      if (!record.startedAt) record.startedAt = new Date().toISOString();
+      requestWakeLock();
+
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const { latitude: lat, longitude: lng, accuracy, speed } = pos.coords;
+          lastPos = { lat, lng, accuracy };
+          document.getElementById("status").textContent = "기록 중 (GPS 수신양호)";
+          document.getElementById("curPos").textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)} (±${Math.round(accuracy)}m)`;
+
+          // 정확도 40m 초과 노이즈 제외 및 직전 지점과 5m 이상 이동 시 저장
+          if (accuracy > 40) return;
+          const prev = record.points[record.points.length - 1];
+          if (!prev || getDistanceMeters(prev.lat, prev.lng, lat, lng) >= 5) {
+            record.points.push({
+              lat,
+              lng,
+              time: new Date().toISOString(),
+              speed: speed ? Number((speed * 3.6).toFixed(1)) : 0
+            });
+            saveLocal();
+          }
+        },
+        (err) => {
+          document.getElementById("status").textContent = "GPS 오류: " + err.message;
+        },
+        { enableHighAccuracy: true, maximumAge: 1000, timeout: 10000 }
+      );
+
+      btn.textContent = "⏸ 주행 기록 중지";
+      btn.className = "btn-stop";
+    }
+
+    function markStop() {
+      if (!lastPos) {
+        alert("아직 GPS 좌표를 잡지 못했습니다. 기록 시작 후 잠시 기다려주세요.");
+        return;
+      }
+      record.stops.push({
+        index: record.stops.length + 1,
+        building: "",
+        memo: "",
+        lat: lastPos.lat,
+        lng: lastPos.lng,
+        time: new Date().toISOString()
+      });
+      saveLocal();
+    }
+
+    function downloadJSON() {
+      saveLocal();
+      const blob = new Blob([JSON.stringify(record, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `${record.routeName}_${dateStr}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function resetData() {
+      if (!confirm("현재 기록을 모두 지우고 새로 시작할까요? 먼저 JSON 저장을 권장합니다.")) return;
+      record = { routeName: "2회차_등하원", startedAt: null, points: [], stops: [] };
+      saveLocal();
+    }
+
+    document.getElementById("routeName").value = record.routeName;
+    renderUI();
+  </script>
+</body>
+</html>
